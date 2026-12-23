@@ -1,0 +1,786 @@
+#!/usr/bin/env python3
+"""
+gamestream-facebook: automatiza Facebook para gamestream.
+
+  Directo en el PERFIL personal (automatización del navegador con Playwright):
+    gamestream-facebook login        abre un navegador para iniciar sesión (sólo la 1ª vez)
+    gamestream-facebook check        comprueba la sesión y que encuentra Live Producer (sin emitir)
+    gamestream-facebook golive       prepara Live Producer y pulsa "Transmitir" cuando Facebook recibe la señal
+                                     (--ready-file F: crea F cuando ya se puede conectar la emisión)
+    gamestream-facebook end          pulsa "Finalizar" el directo
+
+  Publicar la grabación en tu PÁGINA (API oficial de Meta, no usa navegador):
+    gamestream-facebook page-setup   asistente para conectar tu Página (sólo la 1ª vez)
+    gamestream-facebook upload FICHERO [--title T] [--description D]
+
+gamestreamd llama a golive/end/upload solo si lo activas en gamestream.conf:
+    facebook_autostart = browser
+    facebook_page_upload = yes
+
+Facebook cambia su interfaz a menudo. Si un botón deja de encontrarse, los
+textos que se buscan se pueden ajustar sin tocar código en
+~/.config/gamestream/facebook-labels.json (ver "check" y la carpeta de
+diagnóstico ~/.local/state/gamestream/facebook/).
+"""
+import fcntl
+import getpass
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+HOME = os.path.expanduser("~")
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "gamestream")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), "gamestream")
+DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share"), "gamestream")
+PROFILE_DIR = os.path.join(DATA_DIR, "facebook-profile")      # sesión del navegador (cookies)
+VENV_PY = os.path.join(DATA_DIR, "venv", "bin", "python3")
+DEBUG_DIR = os.path.join(STATE_DIR, "facebook")
+LOG_FILE = os.path.join(STATE_DIR, "gamestream-facebook.log")
+LOCK_FILE = os.path.join(STATE_DIR, "facebook.lock")
+PAGE_FILE = os.path.join(CONFIG_DIR, "facebook-page.json")     # token de la Página (chmod 600)
+LABELS_FILE = os.path.join(CONFIG_DIR, "facebook-labels.json")
+
+PRODUCER_URL = os.environ.get("GS_FB_PRODUCER_URL", "https://www.facebook.com/live/producer")
+GRAPH = os.environ.get("GS_FB_GRAPH", "https://graph.facebook.com")
+GRAPH_VIDEO = os.environ.get("GS_FB_GRAPH_VIDEO", "https://graph-video.facebook.com")
+API_VERSION = os.environ.get("GS_FB_API_VERSION", "v25.0")
+
+# Textos (expresiones regulares, sin distinguir mayúsculas) que se buscan en la
+# interfaz en español. Se pueden ampliar en facebook-labels.json.
+DEFAULT_LABELS = {
+    # pantalla de inicio de Live Producer v2: hay que entrar en la configuración
+    "setup": [r"^configurar v[ií]deo en directo$", r"^configurar transmisi[oó]n en directo$", r"^set up live video$"],
+    # texto que indica que la fuente "Software de streaming" ya está activa
+    "stream_key_visible": [r"clave de streaming", r"clave de transmisi[oó]n", r"stream key"],
+    # texto que aparece cuando no hay ningún directo en curso
+    "not_live": [r"no est[aá]s transmitiendo en directo", r"you('| a)re not live"],
+    # Live Producer 2026: el botón de abajo a la izquierda se llama "Transmitir"
+    # (hay un paso con el mismo nombre en la lista de pasos: se usa el último)
+    "go_live": [r"^transmitir$", r"^transmitir en directo$", r"^emitir en directo$", r"^ir en directo$", r"^publicar en directo$",
+                r"^go live$"],
+    "end_live": [r"^finalizar v[ií]deo en directo$", r"finalizar (la )?transmisi[oó]n( en directo)?", r"finalizar (el )?(v[ií]deo )?en directo",
+                 r"^finalizar directo$", r"^end live video$"],
+    "end_confirm": [r"^finalizar$", r"finalizar (la )?transmisi[oó]n", r"^finalizar v[ií]deo en directo$", r"^end$"],
+    "streaming_software": [r"software de (streaming|transmisi[oó]n)", r"clave de transmisi[oó]n", r"streaming software"],
+    "cookies": [r"rechazar cookies opcionales", r"permitir (todas las )?cookies( esenciales)?", r"decline optional cookies"],
+    "dismiss": [r"^cerrar$", r"^ahora no$", r"^entendido$", r"^aceptar$"],
+}
+
+
+# ---------------------------------------------------------------------------
+# utilidades
+# ---------------------------------------------------------------------------
+def log(msg):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    print(msg, file=sys.stderr)
+    try:
+        with open(LOG_FILE, "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def notify(msg):
+    log(msg)
+    if os.environ.get("GS_FB_NO_NOTIFY"):
+        return
+    try:
+        subprocess.Popen(["notify-send", "-a", "gamestream", "-u", "low", "-t", "5000", "gamestream · Facebook", msg],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def read_conf():
+    path = os.environ.get("GAMESTREAM_CONFIG") or os.path.join(CONFIG_DIR, "gamestream.conf")
+    conf = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.replace(" ", " ").strip()
+                if not line or line[0] in "#;":
+                    continue
+                m = re.match(r"([^=:]+)[=:](.*)", line)
+                if not m:
+                    continue
+                k = re.sub(r"[\s\-]+", "_", m.group(1).strip().lower())
+                v = m.group(2).split(" #")[0].strip().strip('"').strip("'")
+                conf[k] = v
+    except OSError:
+        pass
+    return conf
+
+
+def labels():
+    lab = {k: list(v) for k, v in DEFAULT_LABELS.items()}
+    try:
+        with open(LABELS_FILE) as f:
+            extra = json.load(f)
+        for k, v in extra.items():
+            lab.setdefault(k, [])
+            lab[k] = list(v) + lab[k]   # los del usuario primero
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log(f"aviso: {LABELS_FILE} no es JSON válido: {e}")
+    return lab
+
+
+class BrowserLock:
+    """El perfil del navegador sólo puede abrirlo un proceso a la vez."""
+
+    def __enter__(self):
+        os.makedirs(STATE_DIR, exist_ok=True)
+        self.f = open(LOCK_FILE, "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+# ---------------------------------------------------------------------------
+# navegador (Playwright)
+# ---------------------------------------------------------------------------
+def import_playwright():
+    try:
+        from playwright.sync_api import sync_playwright  # noqa: F401
+        return sync_playwright
+    except ImportError:
+        # instalado por "install.sh --facebook" en un entorno propio: relanzarse con su Python.
+        # (no se comparan rutas reales: el python del venv es un enlace al del sistema)
+        if os.path.exists(VENV_PY) and not os.environ.get("GS_FB_IN_VENV"):
+            os.environ["GS_FB_IN_VENV"] = "1"
+            os.execv(VENV_PY, [VENV_PY] + sys.argv)
+        if os.path.exists(VENV_PY):
+            print(f"El entorno {os.path.dirname(os.path.dirname(VENV_PY))} existe pero no tiene Playwright.\n"
+                  "Vuelve a ejecutar:  ./install.sh --facebook", file=sys.stderr)
+        else:
+            print("Falta Playwright. Instálalo con:  ./install.sh --facebook", file=sys.stderr)
+        sys.exit(3)
+
+
+def open_browser(p, headless, offscreen=True):
+    os.makedirs(PROFILE_DIR, exist_ok=True)
+    kw = dict(user_data_dir=PROFILE_DIR, headless=headless, locale="es-ES",
+              viewport={"width": 1366, "height": 900},
+              args=["--disable-blink-features=AutomationControlled"])
+    exe = os.environ.get("GS_FB_CHROMIUM")
+    if exe:
+        kw["executable_path"] = exe
+        kw["args"] += ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"]
+    elif not headless and offscreen:
+        # ventana fuera de la pantalla: que no le quite el foco al juego
+        kw["args"] += ["--window-position=-3000,-3000"]
+    ctx = p.chromium.launch_persistent_context(**kw)
+    if headless:
+        # sin ventana Chromium se anuncia como "HeadlessChrome": usar la identificación normal
+        try:
+            pg = ctx.pages[0] if ctx.pages else ctx.new_page()
+            ua = pg.evaluate("navigator.userAgent")
+            if "HeadlessChrome" in ua:
+                ctx.close()
+                kw["user_agent"] = ua.replace("HeadlessChrome", "Chrome")
+                ctx = p.chromium.launch_persistent_context(**kw)
+        except Exception:
+            pass
+    return ctx
+
+
+def find(page, names, roles=("button", "link", "menuitem", "radio", "option", "tab"), last=False):
+    """Elemento visible cuyo nombre accesible encaja con alguno de los patrones
+    (el primero, o el último en la página con last=True)."""
+    for pat in names:
+        rx = re.compile(pat, re.I)
+        found = []
+        for role in roles:
+            loc = page.get_by_role(role, name=rx)
+            try:
+                n = loc.count()
+            except Exception:
+                n = 0
+            for i in range(min(n, 8)):
+                el = loc.nth(i)
+                try:
+                    if el.is_visible():
+                        if not last:
+                            return el
+                        found.append(el)
+                except Exception:
+                    pass
+        if found:
+            # el último en orden del documento (el botón del pie, no el paso de la lista)
+            def ypos(el):
+                try:
+                    b = el.bounding_box()
+                    return (b["y"], b["x"]) if b else (0, 0)
+                except Exception:
+                    return (0, 0)
+            return max(found, key=ypos)
+    return None
+
+
+def enabled(el):
+    try:
+        if el.get_attribute("aria-disabled") == "true" or el.get_attribute("disabled") is not None:
+            return False
+        return el.is_enabled()
+    except Exception:
+        return False
+
+
+def needs_login(page):
+    url = page.url.lower()
+    if "/login" in url or "checkpoint" in url:
+        return True
+    try:
+        return page.locator("input[name=email], input[name=pass]").count() > 0
+    except Exception:
+        return False
+
+
+def dismiss_popups(page, lab):
+    for key in ("cookies", "dismiss"):
+        el = find(page, lab[key], roles=("button",))
+        if el:
+            try:
+                el.click(timeout=3000)
+                time.sleep(0.5)
+            except Exception:
+                pass
+
+
+def dump_debug(page, why):
+    """Captura de pantalla + lista de botones visibles, para ajustar facebook-labels.json."""
+    os.makedirs(DEBUG_DIR, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    shot = os.path.join(DEBUG_DIR, f"{stamp}-{why}.png")
+    txt = os.path.join(DEBUG_DIR, f"{stamp}-{why}.txt")
+    try:
+        page.screenshot(path=shot, full_page=True)
+    except Exception:
+        shot = "(sin captura)"
+    names = []
+    try:
+        for el in page.locator("[role=button], button, [role=radio], [role=tab], a[role=link]").all()[:300]:
+            try:
+                if not el.is_visible():
+                    continue
+                n = (el.get_attribute("aria-label") or el.inner_text() or "").strip().replace("\n", " ")
+                if n:
+                    names.append(f"{n[:80]}   [disabled={el.get_attribute('aria-disabled') or 'false'}]")
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:   # texto visible: mensajes de la vista previa, registros de eventos...
+        body = page.inner_text("body", timeout=5000)
+        body = re.sub(r"FB-[\w-]+", "FB-****", body)   # nunca guardar la clave de streaming
+    except Exception:
+        body = ""
+    with open(txt, "w") as f:
+        f.write(f"URL: {page.url}\nMotivo: {why}\n\nBotones visibles:\n" + "\n".join(sorted(set(names))) +
+                "\n\nTexto de la página:\n" + body[:6000])
+    log(f"diagnóstico guardado: {shot} y {txt}")
+    return txt
+
+
+def advance(page, lab, done):
+    """Avanza por las pantallas previas al botón de emitir (cada paso una sola vez)."""
+    for key, roles in (("setup", ("button", "link")),
+                       ("streaming_software", ("radio", "button", "option", "tab"))):
+        if key in done:
+            continue
+        el = find(page, lab[key], roles=roles)
+        if el and key == "streaming_software" and already_streaming_software(page, el, lab):
+            # ¡no volver a pulsarlo! Facebook crea otro directo y la emisión ya
+            # conectada se queda asociada al anterior (sin imagen en ningún sitio)
+            log("'software de streaming' ya estaba elegido: no se toca")
+            done.add(key)
+            continue
+        if el:
+            try:
+                el.click(timeout=5000)
+                log(f"paso: {key}")
+            except Exception:
+                pass
+            done.add(key)
+            if key == "setup":
+                # la pantalla de configuración tarda en cargar: esperar a que aparezca
+                for _ in range(20):
+                    time.sleep(1)
+                    if (find(page, lab["go_live"], roles=("button",), last=True)
+                            or find(page, lab["streaming_software"], roles=("radio", "button", "option", "tab"))):
+                        break
+                dismiss_popups(page, lab)
+            else:
+                time.sleep(2)
+            return True
+    return False
+
+
+def already_streaming_software(page, el, lab):
+    """¿La fuente 'Software de streaming' ya está seleccionada?"""
+    try:
+        for attr in ("aria-pressed", "aria-checked", "aria-selected"):
+            v = el.get_attribute(attr)
+            if v is not None:
+                return v == "true"
+    except Exception:
+        pass
+    try:   # si se ve la clave de streaming, ese modo ya está activo
+        txt = page.inner_text("body", timeout=5000)
+        return any(re.search(p, txt, re.I) for p in lab["stream_key_visible"])
+    except Exception:
+        return True   # ante la duda, no tocar
+
+
+def is_not_live(page, lab):
+    try:
+        txt = page.inner_text("body", timeout=5000)
+    except Exception:
+        return False
+    return any(re.search(p, txt, re.I) for p in lab["not_live"])
+
+
+def open_producer(p, headless):
+    ctx = open_browser(p, headless)
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+    page.goto(PRODUCER_URL, wait_until="domcontentloaded", timeout=60000)
+    time.sleep(3)
+    return ctx, page
+
+
+def cmd_login(_args):
+    sync_playwright = import_playwright()
+    print("Se abre un navegador: inicia sesión en Facebook (marca 'recordar') y ciérralo al terminar.")
+    with BrowserLock(), sync_playwright() as p:
+        ctx = open_browser(p, headless=False, offscreen=False)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.goto("https://www.facebook.com/", wait_until="domcontentloaded")
+        try:
+            page.wait_for_event("close", timeout=0)
+        except Exception:
+            pass
+        ctx.close()
+    print("Sesión guardada en", PROFILE_DIR)
+
+
+def headless_from_conf():
+    v = read_conf().get("facebook_browser_headless", "yes").lower()
+    return v not in ("no", "false", "0", "off")
+
+
+def cmd_check(_args):
+    sync_playwright = import_playwright()
+    lab = labels()
+    with BrowserLock(), sync_playwright() as p:
+        ctx, page = open_producer(p, headless_from_conf())
+        try:
+            if needs_login(page):
+                print("NO hay sesión iniciada: ejecuta  gamestream-facebook login")
+                return 2
+            dismiss_popups(page, lab)
+            en = find(page, lab["end_live"])
+            done = set()
+            if not en:
+                for _ in range(3):   # llega a la pantalla del botón, sin emitir
+                    if find(page, lab["go_live"], roles=("button",), last=True) or not advance(page, lab, done):
+                        break
+                for _ in range(10):  # margen extra si Facebook va lento
+                    if find(page, lab["go_live"], roles=("button",), last=True):
+                        break
+                    time.sleep(1)
+            sw = "streaming_software" in done or find(page, lab["streaming_software"])
+            print("Pantalla de inicio 'Configurar vídeo en directo':", "pulsada" if "setup" in done else "no aparecía")
+            gl = find(page, lab["go_live"], roles=("button",), last=True)
+            en = en or find(page, lab["end_live"])
+            print("Sesión: OK")
+            print("Opción 'software de streaming':", "encontrada" if sw else "no encontrada")
+            print("Botón 'Transmitir en directo':", ("encontrado, " + ("activo" if enabled(gl) else "desactivado (normal sin señal)")) if gl else "no encontrado")
+            print("Botón 'Finalizar' (sólo existe en directo):", "encontrado" if en else "no encontrado")
+            txt = dump_debug(page, "check")
+            print("Lista de botones visibles y captura en:", os.path.dirname(txt))
+            return 0 if gl or en else 1
+        finally:
+            ctx.close()
+
+
+READY = {"path": None, "sent": False}
+
+
+def signal_ready(msg="ok"):
+    """Avisa a gamestreamd de que ya puede conectar la emisión de Facebook (una sola vez)."""
+    if not READY["path"] or READY["sent"]:
+        return
+    READY["sent"] = True
+    try:
+        tmp = READY["path"] + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(msg + "\n")
+        os.replace(tmp, READY["path"])
+    except OSError as e:
+        log(f"no se pudo avisar a gamestreamd ({READY['path']}): {e}")
+
+
+def cmd_golive(args):
+    READY["path"] = args.get("--ready-file")
+    sync_playwright = import_playwright()
+    lab = labels()
+    timeout = int(args.get("--timeout", 180))
+    with BrowserLock(), sync_playwright() as p:
+        ctx, page = open_producer(p, headless_from_conf())
+        try:
+            if needs_login(page):
+                notify("Facebook: no hay sesión iniciada. Ejecuta 'gamestream-facebook login'")
+                signal_ready("sin sesión de Facebook")
+                return 2
+            dismiss_popups(page, lab)
+            t0 = time.time()
+            deadline = t0 + timeout
+            done = set()
+            midDump = False
+            lastLog = t0
+            # Sin --ready-file la emisión ya está conectada: no hay nada que esperar
+            ready = not READY["path"]
+            while time.time() < deadline:
+                if not ready:
+                    # 1) preparar Live Producer ANTES de que llegue la emisión: Facebook
+                    #    la ata al directo que existe cuando conecta
+                    if find(page, lab["end_live"]):
+                        signal_ready("ya había un directo en marcha")
+                        ready = True
+                        continue
+                    if advance(page, lab, done):
+                        continue
+                    if find(page, lab["go_live"], roles=("button",), last=True):
+                        time.sleep(1)
+                        log("Live Producer preparado: se conecta la emisión")
+                        signal_ready("ok")
+                        ready = True
+                        t0 = lastLog = time.time()   # los avisos cuentan desde la conexión
+                    elif time.time() - t0 > 40:
+                        dump_debug(page, "golive-preparando")
+                        signal_ready("no encuentro la pantalla de configuración")
+                        ready = True
+                    else:
+                        time.sleep(1)
+                    continue
+                if not midDump and time.time() - t0 > 45:   # captura con la emisión en marcha
+                    dump_debug(page, "golive-esperando")
+                    midDump = True
+                if time.time() - lastLog > 20:
+                    gl = find(page, lab["go_live"], roles=("button",), last=True)
+                    log("esperando a que Facebook reciba la señal: botón " +
+                        ("no visible" if not gl else ("activo" if enabled(gl) else "desactivado")))
+                    lastLog = time.time()
+                if find(page, lab["end_live"]):
+                    notify("Facebook: ya estás en directo")
+                    return 0
+                gl = find(page, lab["go_live"], roles=("button",), last=True)
+                if gl and enabled(gl):
+                    gl.click()
+                    log("pulsado 'Transmitir en directo'")
+                    # a veces pide confirmación con el mismo botón en un diálogo
+                    for _ in range(20):
+                        time.sleep(1)
+                        if find(page, lab["end_live"]):
+                            notify("Facebook: EN DIRECTO en tu perfil")
+                            return 0
+                        dlg = page.get_by_role("dialog")
+                        if dlg.count():
+                            again = find(dlg.first, lab["go_live"], roles=("button",), last=True)
+                            if again and enabled(again):
+                                again.click()
+                    break
+                if advance(page, lab, done):
+                    continue
+                time.sleep(2)   # Facebook tarda unos segundos en recibir la señal
+            if find(page, lab["end_live"]):
+                notify("Facebook: EN DIRECTO en tu perfil")
+                return 0
+            txt = dump_debug(page, "golive")
+            notify("Facebook: no se pudo pulsar 'Transmitir en directo'. Detalles: " + txt)
+            return 1
+        finally:
+            signal_ready("el navegador ha terminado sin preparar Live Producer")
+            ctx.close()
+
+
+def cmd_end(_args):
+    sync_playwright = import_playwright()
+    lab = labels()
+    with BrowserLock(), sync_playwright() as p:
+        ctx, page = open_producer(p, headless_from_conf())
+        try:
+            if needs_login(page):
+                notify("Facebook: no hay sesión iniciada para finalizar el directo")
+                return 2
+            dismiss_popups(page, lab)
+            end = None
+            for _ in range(10):
+                end = find(page, lab["end_live"])
+                if end:
+                    break
+                time.sleep(1)
+            if not end:
+                if is_not_live(page, lab):
+                    log("no hay ningún directo en curso: nada que finalizar")
+                    return 0
+                txt = dump_debug(page, "end")
+                notify("Facebook: no encuentro cómo finalizar el directo (se cerrará solo al dejar de recibir vídeo). " + txt)
+                return 1
+            end.click()
+            for _ in range(15):
+                time.sleep(1)
+                dlg = page.get_by_role("dialog")
+                if dlg.count():
+                    ok = find(dlg.first, lab["end_confirm"], roles=("button",))
+                    if ok and enabled(ok):
+                        ok.click()
+                        time.sleep(2)
+                if not find(page, lab["end_live"]):
+                    notify("Facebook: directo finalizado")
+                    return 0
+            txt = dump_debug(page, "end")
+            notify("Facebook: no se pudo finalizar el directo (se cerrará solo al dejar de recibir vídeo). " + txt)
+            return 1
+        finally:
+            ctx.close()
+
+
+# ---------------------------------------------------------------------------
+# Página: API oficial de Meta
+# ---------------------------------------------------------------------------
+def http(method, url, fields=None, files=None, timeout=120):
+    """Petición sencilla con urllib; multipart si hay 'files'. Devuelve el JSON."""
+    data, headers = None, {}
+    if files:
+        boundary = uuid.uuid4().hex
+        parts = []
+        for k, v in (fields or {}).items():
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+        for k, (fname, content) in files.items():
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"; filename="{fname}"\r\n'
+                         f'Content-Type: application/octet-stream\r\n\r\n'.encode() + content + b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode())
+        data = b"".join(parts)
+        headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+    elif fields is not None and method == "POST":
+        data = urllib.parse.urlencode(fields).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    elif fields:
+        url += ("&" if "?" in url else "?") + urllib.parse.urlencode(fields)
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")
+        try:
+            err = json.loads(body).get("error", {})
+            raise RuntimeError(f"Facebook: {err.get('message', body)} (código {err.get('code')})")
+        except (ValueError, AttributeError):
+            raise RuntimeError(f"HTTP {e.code}: {body[:300]}")
+
+
+def cmd_page_setup(_args):
+    print("""
+Conectar tu Página de Facebook para publicar ahí las grabaciones (sólo una vez)
+------------------------------------------------------------------------------
+1. Entra en https://developers.facebook.com/apps y crea una app
+   ("Otro" / "Empresa"). Queda en modo desarrollo: no hace falta revisión de
+   Meta para publicar en Páginas que administras tú.
+2. Abre el Explorador de la API Graph: https://developers.facebook.com/tools/explorer
+   - Arriba a la derecha elige tu app.
+   - En "Permisos" añade: pages_show_list, pages_read_engagement, pages_manage_posts
+   - Pulsa "Generate Access Token" y acepta con tu cuenta (elige tu Página).
+   - Copia el token que aparece.
+3. En tu app: Configuración > Básica: copia el "Identificador de la app" y la
+   "Clave secreta de la app".
+""")
+    def secret_input(prompt):
+        v = getpass.getpass(prompt + " (al pegar no se ve nada; pega con Ctrl+Shift+V y pulsa Enter): ").strip()
+        print(f"   recibido ({len(v)} caracteres)" if v else "   (vacío)")
+        return v
+
+    app_id = input("Identificador de la app: ").strip()
+    secret = secret_input("Clave secreta de la app")
+    short = secret_input("Token de acceso del Explorador de la API Graph")
+    if not app_id.isdigit():
+        print("El identificador de la app son sólo números (Configuración > Básica).")
+        return 1
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", secret):
+        print("Esa no parece la clave secreta: son 32 caracteres (números y letras a-f).\n"
+              "En Configuración > Básica pulsa 'Mostrar' junto a 'Clave secreta de la app' y copia ese texto\n"
+              "(no los puntos ••••, ni el 'Token de cliente' de Configuración > Avanzada).")
+        return 1
+    if len(short) < 50:
+        print("Ese token parece incompleto: el del Explorador es una cadena muy larga que empieza por 'EAA'.")
+        return 1
+    # 1) ¿el token es válido? (los del Explorador caducan en ~1-2 horas)
+    try:
+        me = http("GET", f"{GRAPH}/{API_VERSION}/me", {"access_token": short, "fields": "id,name"})
+        print(f"   token válido: cuenta de {me.get('name', '?')}")
+    except RuntimeError as e:
+        print(f"El token del Explorador no es válido: {e}\n"
+              "Genera uno nuevo en el Explorador (con tu app elegida arriba a la derecha) y vuelve a intentarlo.")
+        return 1
+    # 2) cambiarlo por uno de larga duración (aquí falla si el token es de otra app o la clave secreta no es correcta)
+    try:
+        ll = http("GET", f"{GRAPH}/{API_VERSION}/oauth/access_token",
+                  {"grant_type": "fb_exchange_token", "client_id": app_id, "client_secret": secret,
+                   "fb_exchange_token": short})
+    except RuntimeError as e:
+        print(f"No se pudo obtener el token de larga duración: {e}\n"
+              "Comprueba que la clave secreta es la de esta app y que en el Explorador estaba elegida esta misma app.")
+        return 1
+    user_token = ll["access_token"]
+    pages = http("GET", f"{GRAPH}/{API_VERSION}/me/accounts", {"access_token": user_token, "fields": "id,name,access_token"})
+    pages = pages.get("data", [])
+    if not pages:
+        print("Tu cuenta no administra ninguna Página o no diste permiso a la app para ella.")
+        return 1
+    for i, pg in enumerate(pages):
+        print(f"  {i + 1}. {pg['name']} ({pg['id']})")
+    sel = 0
+    if len(pages) > 1:
+        sel = int(input("Número de la Página: ").strip() or "1") - 1
+    pg = pages[sel]
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    fd = os.open(PAGE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"page_id": pg["id"], "page_name": pg["name"], "page_token": pg["access_token"]}, f, indent=2)
+    # el token de Página obtenido de un token de usuario de larga duración no caduca
+    print(f"\nListo: las grabaciones se publicarán en «{pg['name']}».")
+    print(f"Datos guardados en {PAGE_FILE} (sólo legible por ti).")
+    print("Activa la subida en gamestream.conf con:  facebook_page_upload = yes")
+    return 0
+
+
+def remux_mp4(path):
+    """MKV -> MP4 sin recodificar (Facebook lo procesa mejor). Si no hay ffmpeg, se sube tal cual."""
+    if path.lower().endswith(".mp4"):
+        return path, False
+    out = os.path.splitext(path)[0] + ".mp4"
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", path, "-map", "0", "-c", "copy",
+           "-movflags", "+faststart", "-tag:v", "avc1", out]
+    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name",
+                            "-of", "csv=p=0", path], capture_output=True, text=True)
+    if probe.returncode == 0 and "hevc" in probe.stdout:
+        cmd[cmd.index("avc1")] = "hvc1"
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        return path, False
+    if r.returncode != 0:
+        log(f"no se pudo convertir a MP4 ({r.stderr.strip()[:200]}): se sube el original")
+        return path, False
+    return out, True
+
+
+def cmd_upload(args):
+    path = args.get("FILE")
+    if not path or not os.path.exists(path):
+        print("uso: gamestream-facebook upload FICHERO [--title T] [--description D]", file=sys.stderr)
+        return 1
+    try:
+        with open(PAGE_FILE) as f:
+            pg = json.load(f)
+    except FileNotFoundError:
+        notify("Facebook: falta conectar la Página ('gamestream-facebook page-setup')")
+        return 2
+    title = args.get("--title") or os.path.splitext(os.path.basename(path))[0]
+    desc = args.get("--description", "")
+    up, tmp = remux_mp4(path)
+    size = os.path.getsize(up)
+    log(f"subiendo {up} ({size / 1e6:.0f} MB) a la Página «{pg['page_name']}»")
+    url = f"{GRAPH_VIDEO}/{API_VERSION}/{pg['page_id']}/videos"
+    tok = pg["page_token"]
+    try:
+        st = http("POST", url, {"access_token": tok, "upload_phase": "start", "file_size": str(size)})
+        sess, vid = st["upload_session_id"], st.get("video_id")
+        start, end = int(st["start_offset"]), int(st["end_offset"])
+        last_pct = -10
+        with open(up, "rb") as f:
+            while start < end:
+                f.seek(start)
+                chunk = f.read(end - start)
+                for attempt in range(5):
+                    try:
+                        r = http("POST", url, {"access_token": tok, "upload_phase": "transfer",
+                                               "upload_session_id": sess, "start_offset": str(start)},
+                                 files={"video_file_chunk": ("chunk", chunk)}, timeout=600)
+                        break
+                    except Exception as e:
+                        if attempt == 4:
+                            raise
+                        log(f"reintentando fragmento en {start}: {e}")
+                        time.sleep(5 * (attempt + 1))
+                start, end = int(r["start_offset"]), int(r["end_offset"])
+                pct = int(start * 100 / size)
+                if pct - last_pct >= 10:
+                    log(f"subida {pct}%")
+                    last_pct = pct
+        fin = http("POST", url, {"access_token": tok, "upload_phase": "finish", "upload_session_id": sess,
+                                 "title": title, "description": desc, "published": "true"})
+        if not fin.get("success", True):
+            raise RuntimeError(f"respuesta inesperada al finalizar: {fin}")
+        link = f"https://www.facebook.com/{vid}" if vid else ""
+        notify(f"Vídeo publicado en la Página «{pg['page_name']}»: {title} {link}")
+        return 0
+    except Exception as e:
+        notify(f"Facebook: error subiendo el vídeo a la Página: {e}")
+        return 1
+    finally:
+        if tmp and os.environ.get("GS_FB_KEEP_MP4") is None:
+            try:
+                os.remove(up)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+def parse(argv):
+    a, rest = {}, []
+    i = 0
+    while i < len(argv):
+        if argv[i].startswith("--") and i + 1 < len(argv):
+            a[argv[i]] = argv[i + 1]
+            i += 2
+        else:
+            rest.append(argv[i])
+            i += 1
+    if rest:
+        a["FILE"] = rest[0]
+    return a
+
+
+def main():
+    cmds = {"login": cmd_login, "check": cmd_check, "golive": cmd_golive, "end": cmd_end,
+            "page-setup": cmd_page_setup, "upload": cmd_upload}
+    if len(sys.argv) < 2 or sys.argv[1] not in cmds:
+        print(__doc__)
+        return 1
+    try:
+        return cmds[sys.argv[1]](parse(sys.argv[2:])) or 0
+    except KeyboardInterrupt:
+        return 130
+    except Exception as e:
+        notify(f"Facebook ({sys.argv[1]}): {e}")
+        return 1
+    finally:   # nunca dejar a gamestreamd esperando
+        signal_ready(f"error en gamestream-facebook {sys.argv[1]}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

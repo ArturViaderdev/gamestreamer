@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Emitir escritorio (gamestream)
+Comment=Emite el escritorio entero con la cámara: para juegos con antitrampas. Ábrelo otra vez para parar.
+Exec=gamestream-desktop
+Icon=media-record
+Terminal=false
+Categories=AudioVideo;Video;

@@ -1,0 +1,155 @@
+# Copia este fichero a ~/.config/gamestream/gamestream.conf
+# Se relee cada vez que empiezas a emitir: no hace falta reiniciar el daemon.
+
+# --- Destinos -------------------------------------------------------------
+# service = lista de destinos separados por comas (se emite a todos a la vez):
+#   twitch, youtube, steam, facebook, kick, custom
+# Ej.: service = youtube, steam      (cada destino tiene su conexión: si uno
+# se cae, los demás siguen). "ambos" equivale a "twitch, youtube".
+service = twitch
+
+# Claves de emisión (y servidor si hace falta)
+#   Twitch:   Panel de control > Ajustes > Emisión > Clave de emisión principal
+#   YouTube:  YouTube Studio > Emitir en directo > Clave de emisión
+#   Steam:    steamcommunity.com/broadcast/upload > "Create RTMP Token":
+#             "Upload Token" -> steam_key, "Upload Server" -> steam_server
+#   Facebook: Live Producer > Software de streaming > Clave de transmisión
+#   Kick:     kick.com > Creator Dashboard > Settings > Stream URL & Key
+twitch_key = PON_AQUI_TU_CLAVE_DE_TWITCH
+youtube_key = PON_AQUI_TU_CLAVE_DE_YOUTUBE
+# steam_key = TU_UPLOAD_TOKEN_DE_STEAM
+# steam_server = rtmp://XXXX.broadcast.steamcontent.com/app   (el que te dé Steam)
+# facebook_key = TU_CLAVE_DE_FACEBOOK
+# (Facebook usa rtmps://live-api-s.facebook.com:443/rtmp/ por defecto)
+# kick_key = TU_CLAVE_DE_KICK
+# kick_server = rtmps://....global-contribute.live-video.net/app   (si tu panel muestra otro distinto al de por defecto)
+
+# Facebook en tu PERFIL personal (scripts/gamestream-facebook, instala con
+# "./install.sh --facebook" y luego "gamestream-facebook login" una vez):
+#   facebook_autostart = browser   pulsa "Transmitir en directo" y "Finalizar" por ti
+#   Usa en Live Producer una "clave de transmisión persistente" en facebook_key.
+#   Facebook se conecta cuando el navegador ha preparado Live Producer (los
+#   demás destinos empiezan al momento).
+# facebook_autostart = no
+# facebook_browser_headless = yes  (no = navegador con ventana, para depurar)
+#
+# Publicar la grabación en tu PÁGINA al terminar (API oficial de Meta; conecta
+# la Página una vez con "gamestream-facebook page-setup"). Necesita "record".
+# facebook_page_upload = no
+# facebook_page_title = {juego} - directo del {fecha}     ({hora} también vale)
+
+# Tasa de bits por servicio (kbps, opcional; si no, se usa "bitrate").
+# Twitch: hasta ~6000. YouTube 1080p60: 9000-12000; 1440p60: 24000 HEVC;
+# 4K60: 35000 HEVC. Steam 1080p60: ~6000. Facebook 1080p60: 4500-9000.
+# Kick: hasta 1080p, 1000-8000 (1080p60: 6000-8000).
+twitch_bitrate = 6000
+youtube_bitrate = 12000
+# steam_bitrate = 6000
+# facebook_bitrate = 6000
+# kick_bitrate = 8000
+
+# Resolución y códec por servicio: <servicio>_resolution / <servicio>_codec
+# (opcional; si no, se usan "resolution" y "codec"). Ejemplo: 4K en YouTube y
+# 1080p en Twitch a la vez. Twitch, Steam, Facebook y Kick usan siempre h264.
+#   youtube_resolution = 3840x2160
+#   youtube_codec = hevc
+#   twitch_resolution = 1920x1080
+# Coste: la misma resolución se captura una sola vez; la misma resolución + tasa
+# + códec se codifica una sola vez. Cada resolución distinta añade un escalado en
+# la GPU (décimas de ms) y cada combinación distinta, una codificación NVENC.
+
+# Servidores (opcional; por defecto los globales de cada servicio)
+# twitch_server = rtmp://ingest.global-contribute.live-video.net/app
+# youtube_server = rtmp://a.rtmp.youtube.com/live2
+
+# custom: URL completa (RTMP/RTMPS, o un fichero para pruebas: ~/prueba.mkv),
+# o bien custom_server + custom_key
+# url = rtmp://mi-servidor/live/clave
+
+# Grabar también en local mientras emites (opcional). Por defecto copia la
+# resolución, códec y tasa del destino de más calidad (y reutiliza su codificación).
+# Se puede cambiar con record_resolution / record_codec / record_bitrate.
+# Admite fecha y hora en el nombre para no sobrescribir: %Y %m %d %H %M %S
+# También vale sólo una carpeta (record = ~/Vídeos): el nombre se pone solo.
+# record = ~/Vídeos/partida-%Y%m%d-%H%M.mkv
+
+# Comprueba a dónde se va a emitir (claves ocultas):  gamestreamd config
+
+# --- Vídeo -----------------------------------------------------------------
+# Resolución por defecto de todos los destinos; "auto" = la del juego. Se escala
+# en la GPU conservando la proporción (bandas negras si hace falta).
+resolution = 1920x1080
+fps = 60
+# Códec por defecto: h264 | hevc (hevc sólo YouTube; Twitch usa h264 siempre)
+codec = h264
+# kbps por defecto (si no pones twitch_bitrate / youtube_bitrate)
+bitrate = 6000
+# segundos entre keyframes (Twitch exige 2)
+keyint = 2
+# p1 (más rápido) ... p7 (mejor calidad). NVENC es un chip aparte: p4-p5 no afecta a los fps del juego
+preset = p4
+
+# --- Audio -----------------------------------------------------------------
+# auto = lo que suena por los altavoces (monitor de la salida por defecto)
+# none = sin audio del juego, o el nombre de una fuente de "pactl list short sources"
+audio = auto
+audio_volume = 100          # % del audio del juego en la mezcla
+audio_bitrate = 160
+# Ajuste fino de lip-sync en ms: negativo = el audio suena ANTES, positivo =
+# DESPUÉS. La latencia del sistema de sonido (se ve en el log al empezar) y la
+# deriva de reloj en emisiones largas ya se compensan solas.
+audio_delay = 0
+
+# --- Micrófono --------------------------------------------------------------
+# yes / no. Se mezcla con el audio del juego (con auriculares, para no hacer eco)
+microphone = no
+# auto = micrófono predeterminado del sistema, o un nombre de "pactl list short sources"
+microphone_device = auto
+microphone_volume = 100     # %
+
+# --- Cámara -----------------------------------------------------------------
+# yes / no. Se superpone en una esquina; si se desconecta, el directo sigue
+# sin ella y vuelve sola al reconectarla.
+camera = no
+camera_device = /dev/video0
+# Resolución pedida a la cámara (si no la admite, usa la más parecida)
+camera_capture = 640x480
+camera_fps = 30
+# Ancho en el stream, en % del ancho del vídeo (5-60)
+camera_size = 22
+# abajo-derecha | abajo-izquierda | arriba-derecha | arriba-izquierda
+camera_position = abajo-derecha
+camera_margin = 20          # px desde el borde
+camera_border = 3           # px de borde blanco (0 = sin borde)
+camera_mirror = yes         # efecto espejo, como al verte en una videollamada
+# Fondo de la cámara: keep = recuadro normal | remove = sólo la persona, con el
+# juego detrás (como en las videollamadas). Necesita ./install.sh --matting.
+# Con "remove" no hay borde y, si va abajo, la persona se apoya en el borde inferior.
+camera_background = keep
+# camera_matting_size = 384   # resolución a la que se analiza (más = bordes más finos, más CPU)
+# Filtro de cara al arrancar: ninguno | verde | ojos | alien | doom (también necesita
+# ./install.sh --matting). Se cambia en directo con filter_hotkey o con
+#   gamestreamd filter [siguiente|ninguno|verde|ojos|alien|doom]
+camera_filter = ninguno
+filter_hotkey = Ctrl+Shift+F10
+
+# --- Escritorio entero: gamestream-desktop (juegos con antitrampas) ---------
+# Para juegos como Fortnite, que no se lanzan con "gamestream": captura la
+# pantalla desde fuera del juego. Abrirlo empieza; abrirlo otra vez para.
+desktop_hotkey = Ctrl+Shift+F11      # empezar/parar mientras está abierto
+desktop_camera = yes                 # webcam al emitir el escritorio
+desktop_camera_background = remove   # remove = silueta (la persona recortada) | keep
+# desktop_source = auto              # auto | portal (Wayland) | x11
+
+# --- Entrada de red: retrocast (equipo retro + webcams desde el portátil) ----
+# Escucha por TCP; cada conexión de retrocast es un directo completo que se
+# reenvía SIN recodificar a los destinos de arriba. 0 = desactivada.
+relay_port = 0
+# relay_name = Retro        # {juego} en los títulos de la Página de Facebook
+
+# --- Control ---------------------------------------------------------------
+# Atajo dentro del juego (X11/XWayland). Ej: Ctrl+Shift+F9, Ctrl+Shift+S, Alt+F9, none
+# Evita Ctrl+F12: en KDE Plasma es "Mostrar escritorio" y minimiza el juego.
+hotkey = Ctrl+Shift+F9
+# Notificación del escritorio al empezar/parar (notify-send)
+notify = yes

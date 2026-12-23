@@ -29,6 +29,8 @@ extern "C" {
 #include <libavutil/pixdesc.h>
 }
 
+#include "matting.h"
+
 // ---------------------------------------------------------------------------
 // Conversión YUV -> BGRA con escalado bilineal, espejo y borde (CPU)
 // ---------------------------------------------------------------------------
@@ -145,17 +147,27 @@ struct CameraOptions {
     std::string position = "abajo-derecha";
     int margin = 20, border = 3;
     bool mirror = true;
-    int stereo = 0;   // 0 = 2D, 1 = half SBS, 2 = full SBS (3D Vision): la cámara se pone en los dos ojos
+    // camera_background = remove: sólo la persona, con el juego de fondo
+    bool removeBg = false;
+    std::string mattingModel;
+    int mattingSize = 384;   // lado mayor de la imagen que analiza la red
+    std::string faceModel;   // detector de caras para los filtros
+    int filter = 0;          // filtro inicial (0 = ninguno)
+    int stereo = 0;          // 0 = 2D, 1 = half SBS, 2 = full SBS (3D Vision): la cámara en los dos ojos. NO QUITAR
+    std::vector<int> streamStereo;   // lo mismo por salida (mismo orden que sizes; vacío = 'stereo' en todas):
+                                     // la grabación MV-HEVC va en full SBS y el directo en half. NO QUITAR
 };
 
 class CameraOverlay : public Overlay {
 public:
     // sizes: resoluciones de salida; la cámara se prepara a la medida de cada una
     CameraOverlay(const CameraOptions& o, const std::vector<std::pair<int, int>>& sizes) : o_(o) {
-        for (auto& sz : sizes) {
+        filter_ = o.filter;
+        for (size_t i = 0; i < sizes.size(); i++) {
             Target t;
-            t.sw = sz.first;
-            t.sh = sz.second;
+            t.sw = sizes[i].first;
+            t.sh = sizes[i].second;
+            t.stereo = i < o.streamStereo.size() && o.streamStereo[i] ? o.streamStereo[i] : o.stereo;   // NO QUITAR
             targets_.push_back(std::move(t));
         }
         thr_ = std::thread(&CameraOverlay::loop, this);
@@ -165,17 +177,25 @@ public:
         if (thr_.joinable()) thr_.join();
     }
 
+    // Filtro de cara (0 ninguno, 1 piel verde, 2 ojos grandes, 3 alien, 4 Doom); se
+    // aplica desde el siguiente fotograma de la cámara
+    void setFilter(int f) {
+        filter_ = f;
+        helperOk_ = true;   // reintentar el auxiliar si había fallado
+    }
+
     // Copia la última imagen de la cámara a la esquina del frame (en VRAM).
-    // En 3D lado a lado, en la misma esquina de cada ojo (a la profundidad de la pantalla).
+    // En 3D lado a lado (capa 3D Vision), en la misma esquina de cada ojo: a la profundidad de
+    // la pantalla y, en half SBS, comprimida a la mitad de ancho como el resto. NO QUITAR
     void apply(CUdeviceptr frame, size_t pitch, int w, int h, CUstream stream) override {
         std::lock_guard<std::mutex> l(m_);
         if (!have_) return;
         Target* t = nullptr;
         for (auto& tg : targets_) if (tg.sw == w && tg.sh == h) t = &tg;
         if (!t) return;
-        const int margin = o_.margin * w / std::max(1, maxW_);   // margen proporcional en salidas menores
-        if (o_.stereo) {
-            const int hw = w / 2, mx = o_.stereo == 1 ? margin / 2 : margin;
+        const int margin = o_.margin * viewW(*t) / std::max(1, maxW_);   // margen proporcional en salidas menores
+        if (t->stereo) {
+            const int hw = w / 2, mx = t->stereo == 1 ? margin / 2 : margin;
             place(*t, frame, pitch, hw, h, mx, margin, stream);
             place(*t, frame + (size_t)hw * 4, pitch, hw, h, mx, margin, stream);
         } else
@@ -184,18 +204,48 @@ public:
 
 private:
     struct Target;
-    void place(Target& tg, CUdeviceptr frame, size_t pitch, int w, int h, int mx, int my, CUstream stream) {
+    void place(Target& tg, CUdeviceptr frame, size_t pitch, int w, int h, int mx, int margin, CUstream stream) {
         Target* t = &tg;
         if (t->ow > w || t->oh > h) return;
         const int ow_ = t->ow, oh_ = t->oh;
-        int x = mx, y = my;
+        int x = mx, y = margin;
         const std::string& p = o_.position;
         bool right = p.find("derech") != std::string::npos || p.find("right") != std::string::npos;
         bool bottom = p.find("abajo") != std::string::npos || p.find("bottom") != std::string::npos;
         if (right) x = w - ow_ - mx;
-        if (bottom) y = h - oh_ - my;
+        if (bottom) y = h - oh_ - (o_.removeBg && matted_ ? 0 : margin);   // la persona "apoyada" en el borde de abajo
         x = std::clamp(x, 0, w - ow_);
         y = std::clamp(y, 0, h - oh_);
+        if (o_.removeBg && matted_) {
+            // Persona recortada: traer ese trozo del juego, mezclar encima con la
+            // máscara y devolverlo (dos copias pequeñas, ~1 ms)
+            const size_t rowBytes = (size_t)ow_ * 4;
+            t->bg.resize(rowBytes * oh_);
+            CUDA_MEMCPY2D dn{};
+            dn.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+            dn.srcDevice = frame + (size_t)y * pitch + (size_t)x * 4;
+            dn.srcPitch = pitch;
+            dn.dstMemoryType = CU_MEMORYTYPE_HOST;
+            dn.dstHost = t->bg.data();
+            dn.dstPitch = rowBytes;
+            dn.WidthInBytes = rowBytes;
+            dn.Height = (size_t)oh_;
+            if (g_cuda.cuMemcpy2DAsync(&dn, stream) != 0) return;
+            g_cuda.cuStreamSynchronize(stream);
+            blendOver(t->bg.data(), rowBytes, t->img.data(), ow_, oh_);
+            CUDA_MEMCPY2D up{};
+            up.srcMemoryType = CU_MEMORYTYPE_HOST;
+            up.srcHost = t->bg.data();
+            up.srcPitch = rowBytes;
+            up.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+            up.dstDevice = dn.srcDevice;
+            up.dstPitch = pitch;
+            up.WidthInBytes = rowBytes;
+            up.Height = (size_t)oh_;
+            g_cuda.cuMemcpy2DAsync(&up, stream);
+            g_cuda.cuStreamSynchronize(stream);
+            return;
+        }
         CUDA_MEMCPY2D cp{};
         cp.srcMemoryType = CU_MEMORYTYPE_HOST;
         cp.srcHost = t->img.data();
@@ -209,6 +259,7 @@ private:
         g_cuda.cuMemcpy2DAsync(&cp, stream);
     }
 
+private:
     bool openDev() {
         fd_ = ::open(o_.device.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
         if (fd_ < 0) return fail(std::string("no se puede abrir ") + o_.device + ": " + strerror(errno));
@@ -263,14 +314,14 @@ private:
             std::lock_guard<std::mutex> l(m_);
             maxW_ = 1;
             for (auto& t : targets_) {
-                maxW_ = std::max(maxW_, t.sw);
-                // en 3D, % del ancho de un ojo tal como se ve (half SBS: el ojo se estira al doble, así que la
-                // imagen se guarda comprimida a la mitad de ancho para que al verla tenga su proporción)
-                const int eyeW = o_.stereo == 2 ? t.sw / 2 : t.sw;
+                maxW_ = std::max(maxW_, viewW(t));
+                // en 3D, % del ancho de un ojo tal como se ve (half SBS: el ojo se estira al doble, así
+                // que la imagen se guarda a la mitad de ancho para verse con su proporción). NO QUITAR
+                const int eyeW = t.stereo == 2 ? t.sw / 2 : t.sw;
                 int ow = std::max(16, (eyeW * o_.sizePct / 100) & ~1);
                 int oh = std::max(16, (ow * capH_ / capW_) & ~1);
                 if (oh > t.sh / 2) { oh = (t.sh / 2) & ~1; ow = (oh * capW_ / capH_) & ~1; }
-                if (o_.stereo == 1) ow = std::max(8, (ow / 2) & ~1);
+                if (t.stereo == 1) ow = std::max(8, (ow / 2) & ~1);
                 t.ow = ow;
                 t.oh = oh;
                 t.img.assign((size_t)ow * oh * 4, 0);
@@ -281,6 +332,8 @@ private:
         }
         LOG("cámara: %s %dx%d %s -> %s en %s%s", o_.device.c_str(), capW_, capH_, mjpeg_ ? "MJPEG" : "YUYV",
             dims.c_str(), o_.position.c_str(), o_.stereo ? " (3D: en los dos ojos)" : "");
+        matting_.stop();      // se vuelve a lanzar con el tamaño de esta captura
+        helperOk_ = true;
         lastError_.clear();
         return true;
     }
@@ -316,13 +369,54 @@ private:
             v.p[0] = data;
             v.stride[0] = stride_;
         }
+        // Recorte y filtros: el auxiliar analiza una versión reducida y devuelve la
+        // máscara y/o la imagen con el filtro
+        bool matted = false, filtered = false;
+        const int filter = filter_.load();
+        if ((o_.removeBg || filter > 0) && helperOk_) {
+            if (!matting_.running()) {
+                mw_ = capW_ >= capH_ ? o_.mattingSize : o_.mattingSize * capW_ / capH_;
+                mh_ = capW_ >= capH_ ? o_.mattingSize * capH_ / capW_ : o_.mattingSize;
+                mw_ &= ~1;
+                mh_ &= ~1;
+                mbgra_.assign((size_t)mw_ * mh_ * 4, 0);
+                mrgb_.assign((size_t)mw_ * mh_ * 3, 0);
+                frgb_.assign((size_t)mw_ * mh_ * 3, 0);
+                matte_.assign((size_t)mw_ * mh_, 255);
+                if (!matting_.start(o_.mattingModel, mw_, mh_, o_.faceModel)) helperOk_ = false;
+                else LOG("cámara: análisis de la imagen a %dx%d (recorte: %s)", mw_, mh_, o_.removeBg ? "sí" : "no");
+            }
+            if (helperOk_) {
+                yuvToBgra(v, mbgra_.data(), mw_, mh_, mw_ * 4, o_.mirror, 0);
+                for (size_t i = 0, n = (size_t)mw_ * mh_; i < n; i++) {   // BGRA -> RGB
+                    mrgb_[i * 3] = mbgra_[i * 4 + 2];
+                    mrgb_[i * 3 + 1] = mbgra_[i * 4 + 1];
+                    mrgb_[i * 3 + 2] = mbgra_[i * 4];
+                }
+                const int st = matting_.run(filter, o_.removeBg, mrgb_.data(), matte_.data(), frgb_.data());
+                if (st >= 0) {
+                    matted = o_.removeBg && (st & 1);
+                    filtered = filter > 0 && (st & 2);
+                } else {
+                    LOG("cámara: el recorte/filtro no responde; la cámara vuelve a salir normal (mira las líneas "
+                        "'cámara:' de arriba)");
+                    matting_.stop();
+                    helperOk_ = false;
+                }
+            }
+        } else if (matting_.running() && !o_.removeBg && filter == 0) {
+            matting_.stop();   // sin recorte ni filtro: no gastar CPU
+        }
         // targets_ sólo cambia de tamaño en openDev (este mismo hilo): se puede convertir sin el lock
         for (auto& t : targets_) {
-            int border = std::max(o_.border > 0 ? 1 : 0, o_.border * t.sw / std::max(1, maxW_));
-            yuvToBgra(v, t.work.data(), t.ow, t.oh, t.ow * 4, o_.mirror, border);
+            int border = matted ? 0 : std::max(o_.border > 0 ? 1 : 0, o_.border * viewW(t) / std::max(1, maxW_));
+            if (filtered) rgbToBgraScaled(frgb_.data(), mw_, mh_, t.work.data(), t.ow, t.oh, border);
+            else yuvToBgra(v, t.work.data(), t.ow, t.oh, t.ow * 4, o_.mirror, border);
+            if (matted) applyMatte(matte_.data(), mw_, mh_, t.work.data(), t.ow, t.oh);
         }
         std::lock_guard<std::mutex> l(m_);
         for (auto& t : targets_) t.img.swap(t.work);
+        matted_ = matted;
         have_ = true;
     }
 
@@ -360,12 +454,23 @@ private:
 
     struct Target {
         int sw = 0, sh = 0;   // resolución de la salida
+        int stereo = 0;       // 0 = 2D, 1 = half SBS, 2 = full SBS en esta salida (NO QUITAR)
         int ow = 0, oh = 0;   // tamaño de la cámara en esa salida
         std::vector<uint8_t> img, work;
+        std::vector<uint8_t> bg;   // trozo del juego para mezclar (sólo con el recorte)
     };
+    Matting matting_;
+    std::atomic<bool> helperOk_{true};   // se desactiva si el auxiliar falla (la cámara sale normal)
+    std::atomic<int> filter_{0};
+    bool matted_ = false;     // la imagen actual lleva máscara
+    int mw_ = 0, mh_ = 0;
+    std::vector<uint8_t> mbgra_, mrgb_, frgb_, matte_;
     CameraOptions o_;
     std::vector<Target> targets_;
-    int maxW_ = 1;
+    int maxW_ = 1;   // ancho mayor tal como se ve (en full SBS, un ojo)
+    // ancho de la salida tal como se ve: en full SBS cada ojo es la mitad; en half SBS el ojo se
+    // estira al ancho entero (NO QUITAR)
+    static int viewW(const Target& t) { return t.stereo == 2 ? t.sw / 2 : t.sw; }
     std::thread thr_;
     std::atomic<bool> quit_{false};
     int fd_ = -1;

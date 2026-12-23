@@ -5,6 +5,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace gs {
 
@@ -58,6 +59,30 @@ inline std::map<std::string, std::string> loadConfig(const std::string& path) {
     }
     fclose(f);
     return m;
+}
+
+// Opciones que aparecen más de una vez (gana la última): suele ser un error al editar
+inline std::vector<std::string> duplicateKeys(const std::string& path) {
+    std::vector<std::string> seen, dup;
+    FILE* f = fopen(path.c_str(), "r");
+    if (!f) return dup;
+    char line[1024];
+    while (fgets(line, sizeof line, f)) {
+        std::string l = trim(line);
+        if (l.empty() || l[0] == '#' || l[0] == ';') continue;
+        size_t eq = l.find('=');
+        if (eq == std::string::npos) eq = l.find(':');
+        if (eq == std::string::npos) continue;
+        std::string k = normKey(l.substr(0, eq));
+        bool was = false;
+        for (auto& x : seen) was |= x == k;
+        bool listed = false;
+        for (auto& x : dup) listed |= x == k;
+        if (was && !listed) dup.push_back(k);
+        seen.push_back(k);
+    }
+    fclose(f);
+    return dup;
 }
 
 } // namespace gs

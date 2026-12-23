@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -139,17 +140,52 @@ static DeviceData* getDevice(void* k) {
     return it == g_devices.end() ? nullptr : it->second;
 }
 
+// Nombre del juego para el log y los títulos: con Proton/Wine el primer
+// argumento es la ruta del .exe ("C:\\...\\ForzaHorizon4.exe" -> "ForzaHorizon4")
+static std::string gameName() {
+    std::string name;
+    if (FILE* f = fopen("/proc/self/cmdline", "rb")) {
+        char buf[4096];
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        name = buf;   // argv[0]
+        size_t p = name.find_last_of("/\\");
+        if (p != std::string::npos) name = name.substr(p + 1);
+        if (name.size() > 4) {
+            std::string ext = name.substr(name.size() - 4);
+            for (auto& c : ext) c = (char)tolower((unsigned char)c);
+            if (ext == ".exe") name.resize(name.size() - 4);
+        }
+    }
+    static const char* generic[] = {"wine", "wine64", "wine-preloader", "wine64-preloader", "wineserver", ""};
+    for (auto g : generic)
+        if (name == g) { name.clear(); break; }
+    if (name.empty()) {
+        char comm[64] = {0};
+        if (FILE* f = fopen("/proc/self/comm", "r")) {
+            if (!fgets(comm, sizeof comm, f)) comm[0] = 0;
+            fclose(f);
+        }
+        name = comm;
+        while (!name.empty() && (name.back() == '\n' || name.back() == ' ')) name.pop_back();
+    }
+    return name.empty() ? std::string(program_invocation_short_name) : name;
+}
+
 // ---------------------------------------------------------------------------
 // Atajo de teclado (X11 / XWayland vía dlopen, sin dependencia de enlazado)
 // ---------------------------------------------------------------------------
 class Hotkey {
 public:
-    bool init() {
+    // envVar / cfgKey / def: de dónde sale la combinación (p. ej. GAMESTREAM_HOTKEY,
+    // "hotkey", "Ctrl+Shift+F9")
+    bool init(const char* envVar = "GAMESTREAM_HOTKEY", const char* cfgKey = "hotkey", const char* def = "Ctrl+Shift+F9") {
         std::string spec;
-        if (const char* e = getenv("GAMESTREAM_HOTKEY")) spec = e;
+        if (const char* e = getenv(envVar)) spec = e;
         else {
             auto cfg = gs::loadConfig(gs::configPath());
-            spec = cfg.count("hotkey") ? cfg["hotkey"] : "Ctrl+Shift+F9";
+            spec = cfg.count(cfgKey) ? cfg[cfgKey] : def;
         }
         if (spec.empty() || spec == "none") return false;
 
@@ -698,14 +734,7 @@ private:
         h.version = GS_PROTO_VERSION;
         h.pid = getpid();
         h.role = GS_ROLE_GAME;
-        {   // /proc/self/comm: con Wine/Proton es el .exe del juego (truncado a 15 letras)
-            char comm[64] = {0};
-            FILE* f = fopen("/proc/self/comm", "r");
-            if (f) { if (!fgets(comm, sizeof comm, f)) comm[0] = 0; fclose(f); }
-            size_t n = strlen(comm);
-            while (n && (comm[n - 1] == '\n' || comm[n - 1] == ' ')) comm[--n] = 0;
-            snprintf(h.exe, sizeof h.exe, "%s", n ? comm : program_invocation_short_name);
-        }
+        snprintf(h.exe, sizeof h.exe, "%s", gameName().c_str());
         sendMsg(&h, sizeof h);
         LOG("conectado con gamestreamd");
         return true;
@@ -766,8 +795,10 @@ private:
     }
 
     void ioLoop() {
-        Hotkey hk;
+        Hotkey hk, hkFilter;
         bool hkOk = hk.init();
+        // segunda tecla: cambiar el filtro de la cámara (piel verde, ojos, alien, Doom...)
+        bool hkFilterOk = hkFilter.init("GAMESTREAM_FILTER_HOTKEY", "filter_hotkey", "Ctrl+Shift+F10");
         uint64_t lastTry = 0;
         while (!quit_) {
             int s;
@@ -796,6 +827,10 @@ private:
             }
             if (hkOk && hk.poll()) {
                 GsSimple t{GS_TOGGLE};
+                sendMsg(&t, sizeof t);
+            }
+            if (hkFilterOk && hkFilter.poll()) {
+                GsSimple t{GS_FILTER_NEXT};
                 sendMsg(&t, sizeof t);
             }
         }
@@ -1052,10 +1087,66 @@ static VKAPI_ATTR void VKAPI_CALL gs_GetDeviceQueue2(VkDevice dev, const VkDevic
     }
 }
 
+// ---------------------------------------------------------------------------
+// GAMESTREAM_VSYNC=1: forzar la sincronización vertical (FIFO) aunque el juego
+// pida IMMEDIATE/MAILBOX (tearing). No se toca nada si la capa de 3dvisionlinux
+// está activa (ENABLE_3DVISION=1): esa capa gobierna su propia presentación a
+// 120 Hz y su emisión/grabación 3D (webcam en cada ojo).
+// ---------------------------------------------------------------------------
+static bool envOn(const char* n) {
+    const char* e = getenv(n);
+    return e && *e && strcmp(e, "0") != 0 && strcasecmp(e, "no") != 0;
+}
+static bool forceVsync() {
+    static const bool on = [] {
+        if (!envOn("GAMESTREAM_VSYNC")) return false;
+        if (envOn("ENABLE_3DVISION") && !envOn("DISABLE_3DVISION")) {
+            LOG("GAMESTREAM_VSYNC ignorado: la capa de 3dvisionlinux controla la presentación");
+            return false;
+        }
+        LOG("vsync forzado (GAMESTREAM_VSYNC=1)");
+        return true;
+    }();
+    return on;
+}
+
+// Los juegos que cambian el modo en cada vkQueuePresentKHR (VK_EXT_swapchain_maintenance1,
+// p. ej. DXVK/VKD3D al cambiar el vsync en el menú) llevan la lista de modos en la cadena
+// pNext. Se cambian a FIFO en el sitio durante la llamada y se restauran después.
+struct ModeOverride {
+    std::vector<std::pair<VkPresentModeKHR*, VkPresentModeKHR>> saved;
+    std::vector<std::pair<uint32_t*, uint32_t>> savedCount;
+    void fifo(VkPresentModeKHR* m) {
+        saved.push_back({m, *m});
+        *m = VK_PRESENT_MODE_FIFO_KHR;
+    }
+    ~ModeOverride() {
+        for (auto& s : saved) *s.first = s.second;
+        for (auto& s : savedCount) *s.first = s.second;
+    }
+};
+
 static VKAPI_ATTR VkResult VKAPI_CALL gs_CreateSwapchainKHR(VkDevice dev, const VkSwapchainCreateInfoKHR* ci,
                                                              const VkAllocationCallbacks* alloc, VkSwapchainKHR* out) {
     DeviceData* dd = getDevice(dkey(dev));
     VkSwapchainCreateInfoKHR c = *ci;
+    ModeOverride mo;
+    if (forceVsync()) {
+        if (c.presentMode != VK_PRESENT_MODE_FIFO_KHR)
+            LOG("vsync: modo de presentación %d -> FIFO", (int)c.presentMode);
+        c.presentMode = VK_PRESENT_MODE_FIFO_KHR;   // FIFO lo admite siempre cualquier GPU
+        // VkSwapchainPresentModesCreateInfoEXT: la lista de modos debe contener el elegido;
+        // se deja sólo FIFO (el primero) para que los cambios por present no lo rompan.
+        for (auto* p = (VkBaseOutStructure*)const_cast<void*>(c.pNext); p; p = p->pNext)
+            if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT) {
+                auto* m = (VkSwapchainPresentModesCreateInfoEXT*)p;
+                if (m->presentModeCount && m->pPresentModes) {
+                    mo.fifo(const_cast<VkPresentModeKHR*>(m->pPresentModes));
+                    mo.savedCount.push_back({&m->presentModeCount, m->presentModeCount});
+                    m->presentModeCount = 1;
+                }
+            }
+    }
     bool canCopy = false;
     if (dd->captureOk && dd->inst->GetPhysicalDeviceSurfaceCapabilitiesKHR) {
         VkSurfaceCapabilitiesKHR caps{};
@@ -1099,6 +1190,14 @@ static VKAPI_ATTR void VKAPI_CALL gs_DestroySwapchainKHR(VkDevice dev, VkSwapcha
 
 static VKAPI_ATTR VkResult VKAPI_CALL gs_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR* pi) {
     DeviceData* dd = getDevice(dkey(q));
+    ModeOverride mo;   // GAMESTREAM_VSYNC: el modo pedido en este present también pasa a FIFO
+    if (forceVsync())
+        for (auto* p = (VkBaseOutStructure*)const_cast<void*>(pi->pNext); p; p = p->pNext)
+            if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT) {
+                auto* m = (VkSwapchainPresentModeInfoEXT*)p;
+                for (uint32_t i = 0; m->pPresentModes && i < m->swapchainCount; i++)
+                    mo.fifo(const_cast<VkPresentModeKHR*>(&m->pPresentModes[i]));
+            }
     if (dd->cap) {
         VkPresentInfoKHR mod;
         VkSemaphore sem;

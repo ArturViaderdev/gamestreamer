@@ -1,3 +1,9 @@
 build/
 build32/
 *.ppm
+*-golive.png
+*-golive.txt
+*-check.png
+*-check.txt
+*-end.png
+*-end.txt

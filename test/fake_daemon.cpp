@@ -82,7 +82,7 @@ int main(int argc, char** argv) {
         if (type == GS_HELLO) {
             GsHello h; memcpy(&h, buf, sizeof h); printf("HELLO de %s pid %d\n", h.exe, h.pid);
             if (autostart) { GsStart s = makeStart(); send(c, &s, sizeof s, 0); started = true; }
-        } else if (type == GS_TOGGLE) {
+        } else if (type == GS_TOGGLE || type == GS_CTL) {
             toggles++; printf("TOGGLE recibido (hotkey)\n");
             if (!started) { GsStart s = makeStart(); send(c, &s, sizeof s, 0); started = true; }
         } else if (type == GS_TEXTURES) {
